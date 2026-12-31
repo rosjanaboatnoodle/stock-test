@@ -239,5 +239,12 @@ $$;
 revoke execute on function crypt_hash(text), crypt_check(text, text), append_edit_history(uuid, jsonb), get_current_stock_levels(text) from public, anon, authenticated;
 grant execute on function crypt_hash(text), crypt_check(text, text), append_edit_history(uuid, jsonb), get_current_stock_levels(text) to service_role;
 
+-- โปรเจกต์ Supabase รุ่นใหม่ไม่ให้สิทธิ์ตารางใหม่อัตโนมัติ ให้เฉพาะระบบหลังบ้าน (service_role) เท่านั้น
+grant usage on schema public to service_role;
+grant all on all tables in schema public to service_role;
+grant all on all sequences in schema public to service_role;
+revoke all on all tables in schema public from anon, authenticated;
+revoke all on all sequences in schema public from anon, authenticated;
+
 insert into app_settings (key, value) values ('stock_kit', '1'::jsonb);
 commit;
