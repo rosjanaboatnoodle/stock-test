@@ -1,0 +1,39 @@
+name: ติดตั้ง
+on: workflow_dispatch
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency: install
+jobs:
+  install:
+    name: ติดตั้ง
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment:
+      name: github-pages
+      url: ${{ steps.web.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: เช็คว่าเปิดหน้าเว็บแล้ว
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          t=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .build_type 2>/dev/null || true)
+          if [ "$t" != "workflow" ]; then
+            echo "::error title=ยังไม่ได้เปิดหน้าเว็บ::ไปที่ Settings > Pages ตรง Source เลือก GitHub Actions แล้วกดติดตั้งใหม่ (โปรเจกต์ต้องเป็น Public)"
+            exit 1
+          fi
+      - name: ติดตั้งฐานข้อมูลและระบบหลังบ้าน
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_TARGET_ID: ${{ secrets.LINE_TARGET_ID }}
+        run: node install/install.mjs
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: app
+      - name: เอาหน้าเว็บขึ้น
+        id: web
+        uses: actions/deploy-pages@v4
