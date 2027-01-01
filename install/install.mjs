@@ -35,7 +35,7 @@ async function findOrCreate() {
     const p = await api("POST", "/v1/projects", { name: NAME, organization_slug: orgs[0].slug || orgs[0].id, region: REGION, db_pass: randomBytes(24).toString("base64url") });
     return p.ref || p.id;
   } catch (e) {
-    if (/limit|maximum/i.test(e.message)) throw new Stop("บัญชี Supabase แบบฟรีสร้างโปรเจกต์ครบจำนวนแล้ว หยุดหรือลบโปรเจกต์ที่ไม่ใช้ก่อน แล้วลองใหม่");
+    if (/limit|maximum/i.test(e.message)) throw new Stop("บัญชี Supabase แบบฟรีสร้างโปรเจกต์ครบจำนวนแล้ว สมัคร Supabase ใหม่ด้วยอีเมลอื่น สร้างรหัสจากบัญชีนั้น แล้วใส่ใน Secrets แทนของเดิม (อย่าลบโปรเจกต์ที่ยังใช้งานอยู่)");
     throw e;
   }
 }

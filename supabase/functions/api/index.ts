@@ -1097,7 +1097,21 @@ async function handleGetAdminLog(p: Record<string, unknown>) {
 // Phase 2: Gemini-backed translation + AI item import
 // ============================================================
 
-const GEMINI_MODEL = "gemini-2.5-flash";
+// ลองตามลำดับ รุ่นไหน Google ปิดแล้ว (404) จะข้ามไปรุ่นถัดไปให้เอง
+const GEMINI_MODELS = ["gemini-2.5-flash", "gemini-3.5-flash-lite"];
+async function geminiGenerate(models: string[], apiKey: string, body: unknown): Promise<Response> {
+  let res!: Response;
+  for (const model of [...models]) {
+    res = await fetchWithTimeout(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+      { method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey }, body: JSON.stringify(body) },
+      90000,
+    );
+    if (res.status !== 404) break;
+    if (models.length > 1) models.splice(models.indexOf(model), 1); // จำไว้ รอบหน้าไม่ต้องลองรุ่นที่ปิดแล้ว
+  }
+  return res;
+}
 
 async function callGemini(parts: unknown[], opts: { jsonMode?: boolean } = {}): Promise<string> {
   const apiKey = Deno.env.get("GEMINI_API_KEY");
@@ -1118,11 +1132,7 @@ async function callGemini(parts: unknown[], opts: { jsonMode?: boolean } = {}): 
   // Supabase Edge Functions' wall-clock limit (network-wait time, not CPU time, so it doesn't
   // burn into the CPU-time budget). The client's own jsonpGet timeout for these calls must stay
   // comfortably above this value or it aborts first and this number never gets the chance to matter.
-  const res = await fetchWithTimeout(
-    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
-    { method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey }, body: JSON.stringify(body) },
-    90000,
-  );
+  const res = await geminiGenerate(GEMINI_MODELS, apiKey, body);
   const data = await res.json();
   if (!res.ok) throw new Error(data?.error?.message || `gemini_http_${res.status}`);
   const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
@@ -1246,13 +1256,52 @@ function looksLikeTranslitFormat_(v: string): boolean {
   return v.includes(" - ") && !/[฀-๿]/.test(v);
 }
 
+// ตัวอย่างคำแปลที่ถูก ใส่ไปกับคำสั่ง ให้ AI เห็นว่าต้องเป็นตัวหนังสือของภาษานั้น ไม่ใช่ตัวไทยที่เขียนเป็นเสียง
+const TRANSLIT_EXAMPLE: Record<string, string> = {
+  lo: "ພິກ - ໝາກເຜັດ", my: "ဖရစ် - ငရုတ်သီး", km: "ព្រិក - ម្ទេស", vi: "phrík - ớt",
+};
+const SCRIPT_CHECK: Record<string, RegExp> = {
+  lo: /[\u0E80-\u0EFF]/, my: /[\u1000-\u109F]/, km: /[\u1780-\u17FF]/, vi: /[A-Za-z]/, en: /[A-Za-z]/,
+};
+// คำแปลใช้ได้เมื่อไม่มีตัวไทยปน มีตัวหนังสือของภาษานั้นจริง และถ้าต้องมีคำอ่านก็มีครบ 2 ส่วน
+function goodName_(v: unknown, lang: string): v is string {
+  if (typeof v !== "string" || !v.trim() || /[\u0E00-\u0E7F]/.test(v)) return false;
+  return SCRIPT_CHECK[lang].test(v) && (!TRANSLITERATE_LANGS.has(lang) || v.includes(" - "));
+}
+
+// ตรวจชื่อที่ AI แปลมา อันที่ผิดตัวหนังสือให้แปลใหม่อีกรอบ (เฉพาะอันที่ผิด) ถ้ายังผิดอยู่ใช้ชื่อไทยเดิม
+// ไม่เก็บของผิด กดอัปเดตคำแปลครั้งหน้าจะลองให้อีก
+async function fixNames_(source: Record<string, string>, result: unknown, lang: string, startedAt: number): Promise<Record<string, string>> {
+  const got = asStringMap_(result), out: Record<string, string> = {};
+  const bad = () => Object.keys(source).filter((k) => !(k in out));
+  for (const k of Object.keys(source)) if (goodName_(got[k], lang)) out[k] = got[k];
+  const left = 90000 - (Date.now() - startedAt); // เว็บรอแต่ละคำขอ 100 วินาที
+  if (bad().length && left > 10000) {
+    const two = TRANSLITERATE_LANGS.has(lang);
+    const prompt = `For each value in this JSON object (Thai restaurant stock names), ${two
+      ? `write "<how the Thai word sounds> - <the ${LANG_NAMES[lang]} word with the same meaning>". BOTH parts must be written in ${SCRIPT_NAMES[lang]}. Example: "พริก" becomes "${TRANSLIT_EXAMPLE[lang]}"`
+      : `translate it into ${LANG_NAMES[lang]}`}. Never use any Thai characters in a value. Keep every key exactly as given. Return ONLY a JSON object of the same shape.\n\n${JSON.stringify(identityMap(bad()))}`;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const text = await Promise.race([
+        callGemini([{ text: prompt }], { jsonMode: true }),
+        new Promise<never>((_, no) => { timer = setTimeout(() => no(new Error("timeout")), left); }),
+      ]);
+      const again = asStringMap_(JSON.parse(text));
+      for (const k of bad()) if (goodName_(again[k], lang)) out[k] = again[k];
+    } catch { /* ใช้ชื่อไทยไปก่อน */ } finally { clearTimeout(timer); }
+  }
+  for (const k of bad()) out[k] = source[k];
+  return out;
+}
+
 // requireTranslitFormat: for the 4 transliteration languages, a value cached in an older shape
 // must count as pending too (one-time re-translate), not just "already done and different from
 // the Thai source" like the ordinary check below.
 function pendingKeys_(source: Record<string, string>, cached: Record<string, string>, requireTranslitFormat = false): string[] {
   return Object.keys(source).filter((k) => {
     const c = cached[k];
-    if (!c || c === source[k]) return true;
+    if (!c || c === source[k] || /[\u0E00-\u0E7F]/.test(c)) return true; // มีตัวไทยปน = แปลผิดไว้ ต้องแปลใหม่
     if (requireTranslitFormat && !looksLikeTranslitFormat_(c)) return true;
     return false;
   });
@@ -1281,7 +1330,7 @@ async function handleTranslateAllMeta(p: Record<string, unknown>) {
   const prompt = TRANSLITERATE_LANGS.has(lang) ? `Process the values in each of these JSON objects from Thai, for a Thai restaurant stock-checking app used by staff who read ${SCRIPT_NAMES[lang]} but not Thai script, keeping every key exactly as given (do not translate keys, only values).
 
 - For "ui": translate the normal MEANING of each value into ${langName} (ordinary translation) — short and natural for restaurant staff, since they need to understand what each button/label/message means.
-- For "units" and "categories": for each value, produce a two-part string with NO Thai script anywhere in it, formatted EXACTLY as: "<phonetic transliteration of how the Thai text sounds, spelled out using ${SCRIPT_NAMES[lang]}> - <the actual ${langName} word or phrase with the same meaning>" — a plain space-dash-space between the two parts, no parentheses. This gives staff two ways to refer to it: how to pronounce the Thai name, and what it actually means in their own language.
+- For "units" and "categories": for each value, produce a two-part string with NO Thai script anywhere in it, formatted EXACTLY as: "<phonetic transliteration of how the Thai text sounds, spelled out using ${SCRIPT_NAMES[lang]}> - <the actual ${langName} word or phrase with the same meaning>" — a plain space-dash-space between the two parts, no parentheses. Write BOTH parts in ${SCRIPT_NAMES[lang]}, never in Thai letters. Example: "พริก" becomes "${TRANSLIT_EXAMPLE[lang]}". This gives staff two ways to refer to it: how to pronounce the Thai name, and what it actually means in their own language.
 
 Return ONLY a single JSON object of the exact shape {"ui": {...}, "units": {...}, "categories": {...}}, with no other text.
 
@@ -1294,6 +1343,7 @@ units: ${JSON.stringify(unitsSource)}
 categories: ${JSON.stringify(categoriesSource)}`;
 
   let parsed: unknown;
+  const startedAt = Date.now();
   try {
     const text = await callGemini([{ text: prompt }], { jsonMode: true });
     parsed = JSON.parse(text);
@@ -1301,6 +1351,9 @@ categories: ${JSON.stringify(categoriesSource)}`;
     return json({ ok: false, error: "translate_failed: " + String((e as Error).message ?? e) });
   }
   const p2 = (parsed && typeof parsed === "object") ? parsed as Record<string, unknown> : {};
+  const [fixedUnits, fixedCats] = await Promise.all([
+    fixNames_(unitsSource, p2.units, lang, startedAt), fixNames_(categoriesSource, p2.categories, lang, startedAt),
+  ]);
   // UI/units/categories are small, bounded sets that don't grow with the catalog, so these three
   // keep getting fully re-translated every run (same as before) -- not worth the extra complexity
   // of skip-if-cached here. Only `items` (the one set that scales with the catalog, and the thing
@@ -1308,8 +1361,8 @@ categories: ${JSON.stringify(categoriesSource)}`;
   const dict = {
     ui: mergeWithFallback(UI_TH, p2.ui),
     items: mergeWithFallback(itemsSource, cachedItems), // keep whatever's already translated; Thai fallback for the rest, pending the chunk phase
-    units: mergeWithFallback(unitsSource, p2.units),
-    categories: mergeWithFallback(categoriesSource, p2.categories),
+    units: fixedUnits,
+    categories: fixedCats,
   };
 
   // เขียนทับ baseline ใหม่ทั้งก้อนตรงนี้ (ไม่ merge กับของเก่าที่แคชไว้ตรงๆ) เพื่อให้รายการสินค้าที่ถูกลบ/เปลี่ยน
@@ -1337,20 +1390,21 @@ async function handleTranslateItemsChunk(p: Record<string, unknown>) {
   if (!names.length) return json({ ok: true, translated: 0 });
   const chunkSource = identityMap(names);
 
-  const prompt = TRANSLITERATE_LANGS.has(lang) ? `These values are Thai food/ingredient/product names in a Thai restaurant stock-checking app used by staff who read ${SCRIPT_NAMES[lang]} but not Thai script, keeping every key exactly as given (do not translate keys, only values). For each value, produce a two-part string with NO Thai script anywhere in it, formatted EXACTLY as: "<phonetic transliteration of how the Thai text sounds, spelled out using ${SCRIPT_NAMES[lang]}> - <the actual ${langName} word or phrase with the same meaning>" — a plain space-dash-space between the two parts, no parentheses. This gives staff two ways to refer to the item: how to pronounce the Thai name, and what it actually means in their own language. Return ONLY a JSON object of the exact same shape, with no other text.
+  const prompt = TRANSLITERATE_LANGS.has(lang) ? `These values are Thai food/ingredient/product names in a Thai restaurant stock-checking app used by staff who read ${SCRIPT_NAMES[lang]} but not Thai script, keeping every key exactly as given (do not translate keys, only values). For each value, produce a two-part string with NO Thai script anywhere in it, formatted EXACTLY as: "<phonetic transliteration of how the Thai text sounds, spelled out using ${SCRIPT_NAMES[lang]}> - <the actual ${langName} word or phrase with the same meaning>" — a plain space-dash-space between the two parts, no parentheses. Write BOTH parts in ${SCRIPT_NAMES[lang]}, never in Thai letters. Example: "พริก" becomes "${TRANSLIT_EXAMPLE[lang]}". This gives staff two ways to refer to the item: how to pronounce the Thai name, and what it actually means in their own language. Return ONLY a JSON object of the exact same shape, with no other text.
 
 ${JSON.stringify(chunkSource)}` : `Translate the values in this JSON object (food/ingredient/product names) from Thai into ${langName}, keeping every key exactly as given (do not translate keys, only values). This is for a Thai restaurant stock-checking app — keep translations short and natural for restaurant staff. Return ONLY a JSON object of the exact same shape, with no other text.
 
 ${JSON.stringify(chunkSource)}`;
 
   let parsed: unknown;
+  const startedAt = Date.now();
   try {
     const text = await callGemini([{ text: prompt }], { jsonMode: true });
     parsed = JSON.parse(text);
   } catch (e) {
     return json({ ok: false, error: "translate_failed: " + String((e as Error).message ?? e) });
   }
-  const translatedChunk = mergeWithFallback(chunkSource, parsed);
+  const translatedChunk = await fixNames_(chunkSource, parsed, lang, startedAt);
 
   // Read-modify-write: merge just this chunk's translated names into whatever translation_cache
   // already has (the baseline translateAllMeta wrote, plus any earlier chunks this same run already
@@ -1374,7 +1428,7 @@ ${JSON.stringify(chunkSource)}`;
 // Model ID per Gemini's TTS docs as of when this was written -- if Gemini ever renames/retires this
 // model, callGeminiTts_ below will surface the exact error text from Gemini (e.g. "model not
 // found") in the ok:false response, so it's a one-line constant to update, not a mystery to debug.
-const GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts";
+const GEMINI_TTS_MODELS = ["gemini-2.5-flash-preview-tts", "gemini-3.8-flash-tts"];
 
 // Gemini's TTS response is raw PCM (signed 16-bit, 24000 Hz, mono) -- not a container format a
 // browser's <audio> element can play on its own. Wrap it in a standard 44-byte WAV header so the
@@ -1430,11 +1484,7 @@ async function callGeminiTts_(text: string, voiceName = "Kore"): Promise<string>
       speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } },
     },
   };
-  const res = await fetchWithTimeout(
-    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_TTS_MODEL}:generateContent`,
-    { method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey }, body: JSON.stringify(body) },
-    90000,
-  );
+  const res = await geminiGenerate(GEMINI_TTS_MODELS, apiKey, body);
   const data = await res.json();
   if (!res.ok) throw new Error(data?.error?.message || `gemini_tts_http_${res.status}`);
   const candidate = data?.candidates?.[0];
